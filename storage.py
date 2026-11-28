@@ -1,26 +1,30 @@
 """
-storage.py - Persistence and report generation for the Research Dashboard.
+storage.py - Persistence and report generation for ResearchPilot's dashboard.
 
 Responsibilities
 ----------------
-1. Save / load / delete research sessions (SQLite, no external dependencies).
-2. Build downloadable reports (Markdown, HTML, JSON, CSV).
+1. Save / load / delete research sessions (SQLite, no extra dependencies).
+2. Save research notes.
+3. Build downloadable reports (Markdown, HTML, JSON, CSV) with references.
 
-Data shapes
------------
-Paper (dict):
-    title: str                      (required)
-    authors: list[str] | str
-    year: int | str
-    abstract: str
-    url: str
-    source: str                     (e.g. "arXiv", "Semantic Scholar")
-    citations: int
+DATA CONTRACT (agree this with Member 1 and Member 2)
+-----------------------------------------------------
+Member 1 (collector) returns a list of paper dicts:
+    title            str   (required)
+    authors          list[str] or "A, B, C"
+    year             int or str
+    abstract         str
+    url              str
+    source           str   e.g. "arXiv", "Semantic Scholar"
+    citations        int
+    relevance_score  0-100 (values between 0 and 1 are treated as fractions)
+    relevance_reason str   short explanation of the score
 
-Analysis: a Markdown string, or a dict of {section_title: text_or_list}.
-
-Record (returned by load_research):
-    {"id", "topic", "created_at", "analysis", "papers", "metadata"}
+Member 2 (analyzer) returns a dict (or a plain Markdown string):
+    summary     str          key findings
+    comparison  str          comparison of research approaches
+    gaps        list[str]    research gaps / opportunities
+    conclusion  str
 """
 
 from __future__ import annotations
@@ -41,7 +45,7 @@ DB_PATH = Path(os.environ.get("RESEARCH_DB", "data/research.db"))
 
 
 # --------------------------------------------------------------------------- #
-# Database helpers
+# Database
 # --------------------------------------------------------------------------- #
 @contextmanager
 def _connect():
@@ -59,8 +63,15 @@ def _connect():
         conn.close()
 
 
+def _ensure_column(conn, table: str, column: str, ddl: str) -> None:
+    """Add a column to an existing table (migrates databases from older versions)."""
+    cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
 def init_db() -> None:
-    """Create tables if they do not exist. Safe to call on every app start."""
+    """Create tables if missing and upgrade old ones. Safe to call repeatedly."""
     with _connect() as conn:
         conn.executescript(
             """
@@ -69,32 +80,53 @@ def init_db() -> None:
                 topic       TEXT NOT NULL,
                 created_at  TEXT NOT NULL,
                 analysis    TEXT NOT NULL DEFAULT '',
-                metadata    TEXT NOT NULL DEFAULT '{}'
+                metadata    TEXT NOT NULL DEFAULT '{}',
+                notes       TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS papers (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                research_id INTEGER NOT NULL
-                            REFERENCES research(id) ON DELETE CASCADE,
-                position    INTEGER NOT NULL,
-                title       TEXT NOT NULL,
-                authors     TEXT,
-                year        TEXT,
-                abstract    TEXT,
-                url         TEXT,
-                source      TEXT,
-                citations   INTEGER
+                id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                research_id      INTEGER NOT NULL
+                                 REFERENCES research(id) ON DELETE CASCADE,
+                position         INTEGER NOT NULL,
+                title            TEXT NOT NULL,
+                authors          TEXT,
+                year             TEXT,
+                abstract         TEXT,
+                url              TEXT,
+                source           TEXT,
+                citations        INTEGER,
+                relevance_score  REAL,
+                relevance_reason TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_papers_research
                 ON papers(research_id);
             """
         )
+        _ensure_column(conn, "research", "notes", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "papers", "relevance_score", "REAL")
+        _ensure_column(conn, "papers", "relevance_reason", "TEXT")
 
 
 # --------------------------------------------------------------------------- #
-# Normalisation helpers
+# Normalisation (the one place to fix format differences between members)
 # --------------------------------------------------------------------------- #
+def _to_score(value: Any) -> float | None:
+    try:
+        x = float(value)
+    except (TypeError, ValueError):
+        return None
+    if 0 <= x <= 1:
+        x *= 100
+    return round(max(0.0, min(100.0, x)), 1)
+
+
+def fmt_score(score: float | None) -> str:
+    if score is None:
+        return "n/a"
+    return f"{int(score)}" if float(score).is_integer() else f"{score:.1f}"
+
+
 def normalize_paper(p: dict[str, Any]) -> dict[str, Any]:
-    """Coerce a paper dict from the collector into the standard shape."""
     authors = p.get("authors") or []
     if isinstance(authors, str):
         authors = [a.strip() for a in re.split(r",|;| and ", authors) if a.strip()]
@@ -111,25 +143,78 @@ def normalize_paper(p: dict[str, Any]) -> dict[str, Any]:
         "url": str(p.get("url") or p.get("link") or "").strip(),
         "source": str(p.get("source") or "").strip(),
         "citations": citations,
+        "relevance_score": _to_score(
+            p.get("relevance_score", p.get("relevance", p.get("score")))
+        ),
+        "relevance_reason": str(
+            p.get("relevance_reason") or p.get("reason") or ""
+        ).strip(),
     }
 
 
-def analysis_to_markdown(analysis: Any) -> str:
-    """Accept a string or a dict of sections and return Markdown text."""
-    if analysis is None:
+def _to_text(value: Any) -> str:
+    """Turn str / list / dict into readable Markdown text."""
+    if value is None:
         return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        return "\n".join(f"- **{k}**: {_to_text(v)}" for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return "\n".join(
+            f"- {_to_text(v)}" if not isinstance(v, dict) else _to_text(v)
+            for v in value
+        )
+    return str(value)
+
+
+def _to_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [_to_text(v) for v in value if _to_text(v)]
+    text = _to_text(value)
+    items = [re.sub(r"^\s*(?:[-*\u2022]|\d+[.)])\s*", "", ln).strip()
+             for ln in text.splitlines()]
+    return [i for i in items if i]
+
+
+_ALIASES = {
+    "summary": ("summary", "findings", "key_findings", "overview"),
+    "comparison": ("comparison", "comparisons", "approaches", "comparison_of_approaches"),
+    "gaps": ("gaps", "research_gaps", "opportunities", "research_opportunities"),
+    "conclusion": ("conclusion", "conclusions"),
+}
+
+
+def normalize_analysis(analysis: Any) -> dict[str, Any]:
+    """Always return {"summary": str, "comparison": str, "gaps": [str], "conclusion": str}."""
+    out: dict[str, Any] = {"summary": "", "comparison": "", "gaps": [], "conclusion": ""}
+    if analysis is None:
+        return out
     if isinstance(analysis, str):
-        return analysis
+        s = analysis.strip()
+        if s.startswith("{"):
+            try:
+                return normalize_analysis(json.loads(s))
+            except ValueError:
+                pass
+        out["summary"] = s
+        return out
     if isinstance(analysis, dict):
-        parts = []
-        for title, body in analysis.items():
-            parts.append(f"## {str(title).replace('_', ' ').title()}")
-            if isinstance(body, (list, tuple)):
-                parts.append("\n".join(f"- {item}" for item in body))
-            else:
-                parts.append(str(body))
-        return "\n\n".join(parts)
-    return str(analysis)
+        lowered = {str(k).lower().replace(" ", "_"): v for k, v in analysis.items()}
+        used = set()
+        for key, names in _ALIASES.items():
+            for name in names:
+                if name in lowered:
+                    used.add(name)
+                    out[key] = _to_list(lowered[name]) if key == "gaps" else _to_text(lowered[name])
+                    break
+        extras = [f"### {k.replace('_', ' ').title()}\n{_to_text(v)}"
+                  for k, v in lowered.items() if k not in used]
+        if extras:
+            out["summary"] = (out["summary"] + "\n\n" + "\n\n".join(extras)).strip()
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -140,41 +225,47 @@ def save_research(
     papers: list[dict],
     analysis: Any,
     metadata: dict | None = None,
+    notes: str = "",
 ) -> int:
-    """Persist one research session and return its new id."""
+    """Persist one research session and return its id."""
     init_db()
     now = datetime.now().isoformat(timespec="seconds")
     with _connect() as conn:
         cur = conn.execute(
-            "INSERT INTO research (topic, created_at, analysis, metadata) "
-            "VALUES (?, ?, ?, ?)",
+            "INSERT INTO research (topic, created_at, analysis, metadata, notes) "
+            "VALUES (?, ?, ?, ?, ?)",
             (
-                topic.strip(),
-                now,
-                analysis_to_markdown(analysis),
+                topic.strip(), now,
+                json.dumps(normalize_analysis(analysis), ensure_ascii=False),
                 json.dumps(metadata or {}, default=str),
+                notes or "",
             ),
         )
         rid = cur.lastrowid
         rows = []
         for i, raw in enumerate(papers):
             p = normalize_paper(raw)
-            rows.append(
-                (
-                    rid, i, p["title"], json.dumps(p["authors"]), p["year"],
-                    p["abstract"], p["url"], p["source"], p["citations"],
-                )
-            )
+            rows.append((
+                rid, i, p["title"], json.dumps(p["authors"]), p["year"],
+                p["abstract"], p["url"], p["source"], p["citations"],
+                p["relevance_score"], p["relevance_reason"],
+            ))
         conn.executemany(
             "INSERT INTO papers (research_id, position, title, authors, year, "
-            "abstract, url, source, citations) VALUES (?,?,?,?,?,?,?,?,?)",
+            "abstract, url, source, citations, relevance_score, relevance_reason) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             rows,
         )
     return rid
 
 
+def update_notes(research_id: int, notes: str) -> None:
+    init_db()
+    with _connect() as conn:
+        conn.execute("UPDATE research SET notes = ? WHERE id = ?", (notes, research_id))
+
+
 def list_research() -> list[dict]:
-    """Return lightweight summaries of all saved sessions, newest first."""
     init_db()
     with _connect() as conn:
         rows = conn.execute(
@@ -190,12 +281,9 @@ def list_research() -> list[dict]:
 
 
 def load_research(research_id: int) -> dict | None:
-    """Load a full session (with papers), or None if it does not exist."""
     init_db()
     with _connect() as conn:
-        r = conn.execute(
-            "SELECT * FROM research WHERE id = ?", (research_id,)
-        ).fetchone()
+        r = conn.execute("SELECT * FROM research WHERE id = ?", (research_id,)).fetchone()
         if r is None:
             return None
         paper_rows = conn.execute(
@@ -211,6 +299,8 @@ def load_research(research_id: int) -> dict | None:
             "url": p["url"] or "",
             "source": p["source"] or "",
             "citations": p["citations"],
+            "relevance_score": p["relevance_score"],
+            "relevance_reason": p["relevance_reason"] or "",
         }
         for p in paper_rows
     ]
@@ -218,9 +308,10 @@ def load_research(research_id: int) -> dict | None:
         "id": r["id"],
         "topic": r["topic"],
         "created_at": r["created_at"],
-        "analysis": r["analysis"],
+        "analysis": normalize_analysis(r["analysis"]),
         "papers": papers,
         "metadata": json.loads(r["metadata"] or "{}"),
+        "notes": r["notes"] or "",
     }
 
 
@@ -231,107 +322,125 @@ def delete_research(research_id: int) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Report builders
+# References + reports
 # --------------------------------------------------------------------------- #
-def _fmt_authors(authors: list[str], limit: int = 4) -> str:
+def rank_papers(papers: list[dict]) -> list[dict]:
+    """Most relevant first (papers without a score go last, order kept)."""
+    return sorted(papers, key=lambda p: -(p.get("relevance_score") or -1))
+
+
+def _apa_authors(authors: list[str]) -> str:
     if not authors:
-        return "Unknown authors"
-    if len(authors) > limit:
-        return ", ".join(authors[:limit]) + " et al."
-    return ", ".join(authors)
+        return "Unknown author"
+    if len(authors) > 6:
+        return ", ".join(authors[:6]) + ", et al."
+    if len(authors) == 1:
+        return authors[0]
+    return ", ".join(authors[:-1]) + ", & " + authors[-1]
+
+
+def build_references(papers: list[dict]) -> list[str]:
+    """APA-style reference strings, in relevance order."""
+    refs = []
+    for p in rank_papers(papers):
+        parts = [f"{_apa_authors(p.get('authors', []))} ({p.get('year') or 'n.d.'}). {p['title']}."]
+        if p.get("source"):
+            parts.append(f"{p['source']}.")
+        if p.get("url"):
+            parts.append(p["url"])
+        refs.append(" ".join(parts))
+    return refs
+
+
+def _paper_meta(p: dict) -> str:
+    authors = p.get("authors", [])
+    auth = ", ".join(authors[:4]) + (" et al." if len(authors) > 4 else "") if authors else "Unknown authors"
+    return " | ".join(x for x in [
+        auth, str(p.get("year") or ""), p.get("source") or "",
+        f"{p['citations']} citations" if p.get("citations") is not None else "",
+    ] if x)
 
 
 def build_markdown_report(record: dict) -> str:
-    """Full report as Markdown."""
-    papers = record.get("papers", [])
-    lines = [
+    papers = rank_papers(record.get("papers", []))
+    a = normalize_analysis(record.get("analysis"))
+    none = "_Not provided._"
+    L = [
         f"# Research Report: {record['topic']}",
         "",
-        f"*Generated: {str(record.get('created_at', '')).replace('T', ' ')}*",
+        f"*Generated: {str(record.get('created_at', '')).replace('T', ' ')}*  ",
         f"*Papers reviewed: {len(papers)}*",
         "",
-        "## AI Analysis",
-        "",
-        analysis_to_markdown(record.get("analysis")) or "_No analysis available._",
-        "",
-        "## Collected Papers",
-        "",
+        "## 1. Key Findings", "", a["summary"] or none, "",
+        "## 2. Comparison of Approaches", "", a["comparison"] or none, "",
+        "## 3. Research Opportunities", "",
     ]
+    L += [f"- {g}" for g in a["gaps"]] or [none]
+    L += ["", "## 4. Conclusion", "", a["conclusion"] or none, "",
+          "## 5. Relevant Papers", ""]
     for i, p in enumerate(papers, 1):
         title = f"[{p['title']}]({p['url']})" if p.get("url") else p["title"]
-        meta = " | ".join(
-            x for x in [
-                _fmt_authors(p.get("authors", [])),
-                str(p.get("year") or ""),
-                p.get("source") or "",
-                f"{p['citations']} citations" if p.get("citations") is not None else "",
-            ] if x
-        )
-        lines.append(f"### {i}. {title}")
-        lines.append(f"*{meta}*")
-        lines.append("")
+        L.append(f"### {i}. {title}")
+        L.append(f"*{_paper_meta(p)}*  ")
+        if p.get("relevance_score") is not None:
+            reason = f" - {p['relevance_reason']}" if p.get("relevance_reason") else ""
+            L.append(f"**Relevance: {fmt_score(p['relevance_score'])}/100**{reason}")
+        L.append("")
         if p.get("abstract"):
-            lines.append(p["abstract"])
-            lines.append("")
-    return "\n".join(lines)
+            L += [p["abstract"], ""]
+    if (record.get("notes") or "").strip():
+        L += ["## 6. Research Notes", "", record["notes"].strip(), ""]
+    L += ["## References", ""]
+    L += [f"{i}. {r}" for i, r in enumerate(build_references(papers), 1)] or [none]
+    return "\n".join(L)
+
+
+def _inline(s: str) -> str:
+    s = html.escape(s)
+    s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
+    s = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"<em>\1</em>", s)
+    s = re.sub(r"\[(.+?)\]\((.+?)\)", r'<a href="\2">\1</a>', s)
+    return s
 
 
 def _markdown_to_html(md: str) -> str:
-    """Use the `markdown` package if installed; otherwise a tiny fallback."""
+    """Use the `markdown` package if installed; otherwise a small built-in converter."""
     try:
         import markdown  # type: ignore
-
-        return markdown.markdown(md, extensions=["extra"])
+        return markdown.markdown(md, extensions=["extra", "nl2br"])
     except ImportError:
         pass
-    out, in_list = [], False
+    out: list[str] = []
+    open_list = None
     for line in md.splitlines():
-        s = html.escape(line.rstrip())
-        if s.startswith("- ") or s.startswith("* "):
-            if not in_list:
-                out.append("<ul>")
-                in_list = True
-            out.append(f"<li>{s[2:]}</li>")
+        ul = re.match(r"^\s*[-*]\s+(.*)", line)
+        ol = re.match(r"^\s*\d+\.\s+(.*)", line)
+        if ul or ol:
+            tag = "ul" if ul else "ol"
+            if open_list != tag:
+                if open_list:
+                    out.append(f"</{open_list}>")
+                out.append(f"<{tag}>")
+                open_list = tag
+            out.append(f"<li>{_inline((ul or ol).group(1))}</li>")
             continue
-        if in_list:
-            out.append("</ul>")
-            in_list = False
-        m = re.match(r"^(#{1,4})\s+(.*)", s)
-        if m:
-            n = len(m.group(1))
-            out.append(f"<h{n}>{m.group(2)}</h{n}>")
-        elif s.strip():
-            s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
-            out.append(f"<p>{s}</p>")
-    if in_list:
-        out.append("</ul>")
+        if open_list:
+            out.append(f"</{open_list}>")
+            open_list = None
+        h = re.match(r"^(#{1,4})\s+(.*)", line)
+        if h:
+            n = len(h.group(1))
+            out.append(f"<h{n}>{_inline(h.group(2))}</h{n}>")
+        elif line.strip():
+            out.append(f"<p>{_inline(line.strip())}</p>")
+    if open_list:
+        out.append(f"</{open_list}>")
     return "\n".join(out)
 
 
 def build_html_report(record: dict) -> str:
-    """Self-contained, print-friendly HTML report (open in browser -> Save as PDF)."""
-    papers = record.get("papers", [])
-    analysis_html = _markdown_to_html(
-        analysis_to_markdown(record.get("analysis")) or "_No analysis available._"
-    )
-    paper_html = []
-    for i, p in enumerate(papers, 1):
-        title = html.escape(p["title"])
-        if p.get("url"):
-            title = f'<a href="{html.escape(p["url"])}">{title}</a>'
-        meta = " &middot; ".join(
-            html.escape(x) for x in [
-                _fmt_authors(p.get("authors", [])),
-                str(p.get("year") or ""),
-                p.get("source") or "",
-                f"{p['citations']} citations" if p.get("citations") is not None else "",
-            ] if x
-        )
-        paper_html.append(
-            f"<div class='paper'><h3>{i}. {title}</h3>"
-            f"<div class='meta'>{meta}</div>"
-            f"<p>{html.escape(p.get('abstract', ''))}</p></div>"
-        )
+    """Print-friendly HTML (open in a browser, then Print -> Save as PDF)."""
+    body = _markdown_to_html(build_markdown_report(record))
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <title>Research Report: {html.escape(record['topic'])}</title>
@@ -340,34 +449,33 @@ def build_html_report(record: dict) -> str:
         padding: 0 1rem; line-height: 1.6; color: #222; }}
  h1 {{ border-bottom: 2px solid #444; padding-bottom: .3rem; }}
  h2 {{ margin-top: 2rem; color: #1a3a5c; }}
- .meta {{ color: #666; font-size: .9rem; font-style: italic; }}
- .paper {{ margin-bottom: 1.4rem; page-break-inside: avoid; }}
+ h3 {{ margin-bottom: .2rem; }}
  a {{ color: #1a56a0; }}
+ li {{ margin-bottom: .4rem; }}
+ @media print {{ h3 {{ page-break-after: avoid; }} }}
 </style></head><body>
-<h1>Research Report: {html.escape(record['topic'])}</h1>
-<p class="meta">Generated {html.escape(str(record.get('created_at', '')))}
- &middot; {len(papers)} papers reviewed</p>
-<h2>AI Analysis</h2>
-{analysis_html}
-<h2>Collected Papers</h2>
-{''.join(paper_html)}
+{body}
 </body></html>"""
 
 
 def build_json_report(record: dict) -> str:
-    return json.dumps(record, indent=2, ensure_ascii=False, default=str)
+    data = dict(record)
+    data["references"] = build_references(record.get("papers", []))
+    return json.dumps(data, indent=2, ensure_ascii=False, default=str)
 
 
 def build_csv_report(record: dict) -> str:
-    """Papers only, as CSV (opens in Excel)."""
     buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(["title", "authors", "year", "source", "citations", "url", "abstract"])
-    for p in record.get("papers", []):
-        writer.writerow([
-            p["title"], "; ".join(p.get("authors", [])), p.get("year", ""),
-            p.get("source", ""), p.get("citations") if p.get("citations") is not None else "",
-            p.get("url", ""), p.get("abstract", ""),
+    w = csv.writer(buf)
+    w.writerow(["rank", "title", "authors", "year", "source", "citations",
+                "relevance_score", "relevance_reason", "url", "abstract"])
+    for i, p in enumerate(rank_papers(record.get("papers", [])), 1):
+        w.writerow([
+            i, p["title"], "; ".join(p.get("authors", [])), p.get("year", ""),
+            p.get("source", ""),
+            p["citations"] if p.get("citations") is not None else "",
+            p["relevance_score"] if p.get("relevance_score") is not None else "",
+            p.get("relevance_reason", ""), p.get("url", ""), p.get("abstract", ""),
         ])
     return buf.getvalue()
 
