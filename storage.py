@@ -7,24 +7,30 @@ Responsibilities
 2. Save research notes.
 3. Build downloadable reports (Markdown, HTML, JSON, CSV) with references.
 
-DATA CONTRACT (agree this with Member 1 and Member 2)
------------------------------------------------------
-Member 1 (collector) returns a list of paper dicts:
-    title            str   (required)
-    authors          list[str] or "A, B, C"
-    year             int or str
-    abstract         str
-    url              str
-    source           str   e.g. "arXiv", "Semantic Scholar"
-    citations        int
-    relevance_score  0-100 (values between 0 and 1 are treated as fractions)
-    relevance_reason str   short explanation of the score
+DATA CONTRACT (the dashboard receives this from Member 4's agent.py)
+-------------------------------------------------------------------
+run_research(topic, max_papers) returns a dict:
 
-Member 2 (analyzer) returns a dict (or a plain Markdown string):
-    summary     str          key findings
-    comparison  str          comparison of research approaches
-    gaps        list[str]    research gaps / opportunities
-    conclusion  str
+    "papers"   list of paper dicts (from research_finder.py, Member 1):
+        title            str   (required)
+        authors          list[str] or "A, B, C"
+        published        "2024-05-01..." (or "year": 2024)   -> shown as the year
+        abstract         str
+        url              str
+        source           str   e.g. "arXiv"
+        citations        int   (optional)
+        relevance_score  0-100 (optional; values between 0 and 1 count as fractions)
+        relevance_reason str   (optional)
+        If no relevance score is given, the dashboard simply hides the bar.
+
+    "analysis" dict (from research_analyst.py, Member 2) or a Markdown string:
+        summary     str          key findings
+        comparison  str          comparison of research methodologies
+        gaps        list[str]    research gaps / opportunities
+        conclusion  str
+
+    "trace"    list (optional)   execution steps (logger.py); dicts or strings
+    "errors"   list[str] (optional)   problems; partial results are still shown
 """
 
 from __future__ import annotations

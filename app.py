@@ -1,22 +1,30 @@
 """
-app.py - Streamlit interface for the ResearchPilot dashboard.
+app.py - Streamlit interface for the ResearchPilot dashboard (Member 3).
 
 Run with:   python -m streamlit run app.py
 
-Connecting teammates' code
---------------------------
-Put collector.py and analyzer.py in the same folder. The app expects:
+How it connects
+---------------
+The dashboard talks ONLY to Member 4's controller, agent.py:
 
-    collect_papers(topic: str, max_papers: int) -> list[dict]       (Member 1)
-    analyze_papers(topic: str, papers: list[dict]) -> dict | str    (Member 2)
+    from agent import run_research
+    result = run_research(topic: str, max_papers: int) -> dict
 
-If their function names differ, edit the two import lines in _load_backend().
-The exact data format is documented at the top of storage.py.
-Until the modules exist the app runs in demo mode with placeholder data.
+The returned dict must contain:
+    "papers"   list[dict]   papers from research_finder.py (Member 1)
+    "analysis" dict         from research_analyst.py (Member 2):
+                            summary, comparison, gaps (list), conclusion
+and may contain (all optional):
+    "trace"    list         execution steps recorded by logger.py
+    "errors"   list[str]    problems that happened (partial results are fine)
+
+If agent.py does not exist yet, the app runs in demo mode with placeholder data.
+The full paper format is documented at the top of storage.py.
 """
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 
 import streamlit as st
@@ -26,55 +34,73 @@ import storage
 st.set_page_config(page_title="ResearchPilot", page_icon="📚", layout="wide")
 storage.init_db()
 
+MAX_TOPIC_LENGTH = 300
+
 
 # --------------------------------------------------------------------------- #
-# Backend hookup (real modules if present, otherwise demo data)
+# Input cleaning (first layer of security: the controller should validate too)
 # --------------------------------------------------------------------------- #
-def _demo_collect(topic: str, max_papers: int) -> list[dict]:
+def clean_topic(raw: str) -> tuple[str, bool]:
+    """Strip control characters, collapse whitespace, cap the length."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", raw or "")
+    text = re.sub(r"\s+", " ", text).strip()
+    truncated = len(text) > MAX_TOPIC_LENGTH
+    return text[:MAX_TOPIC_LENGTH].strip(), truncated
+
+
+# --------------------------------------------------------------------------- #
+# Backend hookup (agent.py if present, otherwise demo data)
+# --------------------------------------------------------------------------- #
+def _demo_pipeline(topic: str, max_papers: int) -> dict:
     approaches = ["Transformer-based", "Graph-based", "Rule-based", "Hybrid", "Reinforcement learning"]
     papers = []
     for i, approach in enumerate(approaches[: max(1, min(max_papers, 5))], 1):
         papers.append({
             "title": f"{approach} Methods for {topic}",
             "authors": ["A. Researcher", "B. Scientist", "C. Scholar"],
-            "year": 2019 + i,
+            "published": f"{2019 + i}-06-01",
             "abstract": f"This placeholder abstract describes a {approach.lower()} "
-                        f"approach to {topic}. Connect the real collector to see actual papers.",
+                        f"approach to {topic}. Connect agent.py to see real papers.",
             "url": "https://arxiv.org",
             "source": "demo",
-            "citations": 15 * i,
             "relevance_score": 96 - 14 * i,
-            "relevance_reason": f"Directly studies {approach.lower()} techniques for the topic.",
+            "relevance_reason": f"Directly studies {approach.lower()} techniques.",
         })
-    return papers
-
-
-def _demo_analyze(topic: str, papers: list[dict]) -> dict:
     return {
-        "summary": f"Demo analysis of {len(papers)} papers on **{topic}**. "
-                   "Most work reports improved accuracy over earlier baselines.",
-        "comparison": "- **Transformer-based**: strong accuracy, high compute cost\n"
-                      "- **Graph-based**: captures relationships, harder to scale\n"
-                      "- **Rule-based**: transparent but inflexible",
-        "gaps": ["Few studies evaluate on real-world, noisy data",
-                 "Limited comparison across languages and domains",
-                 "Little work on efficiency and low-resource settings"],
-        "conclusion": "Connect the real analyzer to replace this placeholder text.",
+        "papers": papers,
+        "analysis": {
+            "summary": f"Demo analysis of {len(papers)} papers on **{topic}**.",
+            "comparison": "- **Transformer-based**: strong accuracy, high compute cost\n"
+                          "- **Graph-based**: captures relationships, harder to scale\n"
+                          "- **Rule-based**: transparent but inflexible",
+            "gaps": ["Few studies use real-world, noisy data",
+                     "Limited comparison across domains",
+                     "Little work on efficiency"],
+            "conclusion": "Connect the real agent to replace this placeholder text.",
+        },
+        "trace": [
+            {"step": "demo_finder", "status": "ok", "detail": f"{len(papers)} placeholder papers"},
+            {"step": "demo_analyst", "status": "ok", "detail": "placeholder analysis"},
+        ],
+        "errors": [],
     }
 
 
 def _load_backend():
-    """Return (collect_fn, analyze_fn, is_demo)."""
+    """Return (run_fn, is_demo, load_error)."""
     try:
-        # >>> EDIT THESE two lines to match your teammates' names <<<
-        from collector import collect_papers      # Member 1
-        from analyzer import analyze_papers       # Member 2
-        return collect_papers, analyze_papers, False
-    except ImportError:
-        return _demo_collect, _demo_analyze, True
+        from agent import run_research          # Member 4's controller
+        return run_research, False, None
+    except ModuleNotFoundError as exc:
+        if exc.name == "agent":                 # agent.py simply doesn't exist yet
+            return _demo_pipeline, True, None
+        # agent.py exists but one of ITS imports failed (e.g. a missing package)
+        return _demo_pipeline, True, f"agent.py could not be loaded: {exc}"
+    except Exception as exc:                    # any other error while importing
+        return _demo_pipeline, True, f"agent.py could not be loaded: {exc}"
 
 
-collect_fn, analyze_fn, DEMO_MODE = _load_backend()
+run_backend, DEMO_MODE, LOAD_ERROR = _load_backend()
 
 
 # --------------------------------------------------------------------------- #
@@ -96,14 +122,21 @@ def save_current() -> None:
     rec["id"] = rid
 
 
-def run_research(topic: str, max_papers: int, auto_save: bool) -> None:
+def run_research_ui(topic: str, max_papers: int, auto_save: bool) -> None:
     with st.status("Running research agent...", expanded=True) as status:
-        st.write("🔎 Searching databases and collecting papers...")
-        papers = [storage.normalize_paper(p) for p in collect_fn(topic, max_papers)]
-        st.write(f"Found {len(papers)} papers.")
-        st.write("🧠 Analyzing papers...")
-        analysis = storage.normalize_analysis(analyze_fn(topic, papers))
-        status.update(label="Research complete", state="complete")
+        st.write("🤖 Agent is searching, analyzing and compiling results...")
+        result = run_backend(topic, max_papers)
+        if not isinstance(result, dict):
+            raise TypeError("agent.run_research must return a dict with 'papers' and 'analysis'")
+        papers = [storage.normalize_paper(p) for p in (result.get("papers") or [])]
+        analysis = storage.normalize_analysis(result.get("analysis"))
+        trace = result.get("trace") or []
+        errors = [str(e) for e in (result.get("errors") or [])]
+        st.write(f"Received {len(papers)} papers.")
+        status.update(
+            label="Research complete" if not errors else "Finished with warnings",
+            state="complete",
+        )
 
     st.session_state.record = {
         "id": None,
@@ -111,7 +144,8 @@ def run_research(topic: str, max_papers: int, auto_save: bool) -> None:
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "analysis": analysis,
         "papers": papers,
-        "metadata": {"max_papers": max_papers, "demo": DEMO_MODE},
+        "metadata": {"max_papers": max_papers, "demo": DEMO_MODE,
+                     "trace": trace, "errors": errors},
         "notes": "",
     }
     st.session_state.saved_id = None
@@ -157,24 +191,28 @@ st.title("📚 ResearchPilot")
 st.caption("Enter a topic. The agent collects papers, evaluates relevance, "
            "compares approaches and finds research gaps.")
 
+if LOAD_ERROR:
+    st.error(LOAD_ERROR)
 if DEMO_MODE:
-    st.warning("Demo mode: `collector` / `analyzer` modules not found, "
-               "showing placeholder data.", icon="⚠️")
+    st.warning("Demo mode: `agent.py` not connected, showing placeholder data.", icon="⚠️")
 
 with st.form("topic_form"):
-    topic = st.text_input(
+    topic_raw = st.text_input(
         "Research topic",
         placeholder="e.g. Retrieval-augmented generation for medical question answering",
     )
     submitted = st.form_submit_button("🚀 Start research", type="primary")
 
 if submitted:
-    if not topic.strip():
+    topic, truncated = clean_topic(topic_raw)
+    if not topic:
         st.error("Please enter a research topic.")
     else:
+        if truncated:
+            st.info(f"Topic shortened to {MAX_TOPIC_LENGTH} characters.")
         try:
-            run_research(topic.strip(), max_papers, auto_save)
-        except Exception as exc:  # show backend errors instead of crashing
+            run_research_ui(topic, max_papers, auto_save)
+        except Exception as exc:  # never crash the dashboard on backend errors
             st.error(f"Research failed: {exc}")
 
 rec = st.session_state.record
@@ -184,9 +222,18 @@ if rec is None:
 
 analysis = storage.normalize_analysis(rec["analysis"])
 papers = rec["papers"]
+meta = rec.get("metadata") or {}
+trace = meta.get("trace") or []
+errors = meta.get("errors") or []
 scores = [p["relevance_score"] for p in papers if p["relevance_score"] is not None]
 
 st.subheader(f"Topic: {rec['topic']}")
+if errors:
+    st.warning("The agent reported problems: " + "; ".join(errors[:3]) +
+               (" ..." if len(errors) > 3 else "") + "  (see the Trace tab)")
+if not papers:
+    st.warning("No papers were found for this topic. Try different keywords.")
+
 m1, m2, m3, m4 = st.columns(4)
 m1.metric("Papers collected", len(papers))
 m2.metric("Avg. relevance", f"{sum(scores) / len(scores):.0f}/100" if scores else "n/a")
@@ -198,14 +245,14 @@ if not st.session_state.saved_id:
         save_current()
         st.rerun()
 
-tab_papers, tab_analysis, tab_notes, tab_report = st.tabs(
-    ["📄 Papers", "🧠 Analysis", "📝 Notes", "⬇️ Report"]
+tab_papers, tab_analysis, tab_notes, tab_report, tab_trace = st.tabs(
+    ["📄 Papers", "🧠 Analysis", "📝 Notes", "⬇️ Report", "🔍 Trace"]
 )
 
 # ----- Papers -------------------------------------------------------------- #
 with tab_papers:
     if not papers:
-        st.info("No papers were collected.")
+        st.info("No papers to show.")
     else:
         f1, f2, f3 = st.columns([3, 2, 2])
         query = f1.text_input("Filter by keyword", key="paper_filter")
@@ -240,9 +287,9 @@ with tab_papers:
                     st.progress(score / 100, text=f"Relevance: {storage.fmt_score(score)}/100")
                     if p["relevance_reason"]:
                         st.caption(f"Why: {p['relevance_reason']}")
-                meta = [", ".join(p["authors"]) or "Unknown authors", p["year"], p["source"],
+                info = [", ".join(p["authors"]) or "Unknown authors", p["year"], p["source"],
                         f"{p['citations']} citations" if p["citations"] is not None else ""]
-                st.caption(" · ".join(m for m in meta if m))
+                st.caption(" · ".join(m for m in info if m))
                 st.write(p["abstract"] or "_No abstract available._")
                 if p["url"]:
                     st.link_button("Open paper", p["url"])
@@ -265,10 +312,8 @@ with tab_analysis:
 # ----- Notes --------------------------------------------------------------- #
 with tab_notes:
     st.write("Write your own notes about this research. They are included in the report.")
-    notes = st.text_area(
-        "Research notes", value=rec.get("notes", ""), height=250,
-        key=f"notes_{rec['created_at']}_{rec['topic']}",
-    )
+    notes_key = f"notes_{rec['created_at']}_{rec['topic']}"
+    notes = st.text_area("Research notes", value=rec.get("notes", ""), height=250, key=notes_key)
     if st.button("💾 Save notes"):
         rec["notes"] = notes
         if st.session_state.saved_id:
@@ -280,9 +325,8 @@ with tab_notes:
 
 # ----- Report -------------------------------------------------------------- #
 with tab_report:
-    # use the latest text from the notes box, even if "Save notes" wasn't clicked
-    notes_key = f"notes_{rec['created_at']}_{rec['topic']}"
-    export = {**rec, "analysis": analysis, "notes": st.session_state.get(notes_key, rec.get("notes", ""))}
+    export = {**rec, "analysis": analysis,
+              "notes": st.session_state.get(notes_key, rec.get("notes", ""))}
     md_report = storage.build_markdown_report(export)
 
     st.write("Download the full report: findings, comparison, research gaps, papers, notes and references.")
@@ -297,3 +341,16 @@ with tab_report:
 
     with st.expander("Preview report", expanded=True):
         st.markdown(md_report)
+
+# ----- Trace --------------------------------------------------------------- #
+with tab_trace:
+    st.write("Steps the agent executed for this research run (recorded by `logger.py`).")
+    for err in errors:
+        st.error(err)
+    if not trace:
+        st.info("No execution trace was provided by the agent.")
+    elif all(isinstance(t, dict) for t in trace):
+        st.dataframe(trace)
+    else:
+        for step in trace:
+            st.markdown(f"- {step}")
