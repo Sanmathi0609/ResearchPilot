@@ -222,3 +222,8 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 data/
+
+.env
+research_results.json
+ResearchPilot_Report.pdf
+*.pyc
