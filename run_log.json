@@ -1,0 +1,50 @@
+[
+  {
+    "timestamp": "2026-11-30T04:41:11.608983+00:00",
+    "step": "validate_topic",
+    "status": "started",
+    "message": "raw topic type=str"
+  },
+  {
+    "timestamp": "2026-11-30T04:41:11.608983+00:00",
+    "step": "validate_topic",
+    "status": "success",
+    "message": "topic='graph neural networks'"
+  },
+  {
+    "timestamp": "2026-11-30T04:41:11.608983+00:00",
+    "step": "find_papers",
+    "status": "started",
+    "message": "topic='graph neural networks'"
+  },
+  {
+    "timestamp": "2026-11-30T04:41:12.824823+00:00",
+    "step": "find_papers",
+    "status": "success",
+    "message": "received 3 raw items"
+  },
+  {
+    "timestamp": "2026-11-30T04:41:12.826848+00:00",
+    "step": "validate",
+    "status": "success",
+    "message": "3 papers accepted"
+  },
+  {
+    "timestamp": "2026-11-30T04:41:12.828873+00:00",
+    "step": "analyze",
+    "status": "started",
+    "message": "3 papers"
+  },
+  {
+    "timestamp": "2026-11-30T04:41:48.789034+00:00",
+    "step": "analyze",
+    "status": "success",
+    "message": "3 research gaps accepted"
+  },
+  {
+    "timestamp": "2026-11-30T04:41:48.808986+00:00",
+    "step": "run",
+    "status": "success",
+    "message": "3 papers used, 0 dropped"
+  }
+]
